@@ -7,6 +7,38 @@
 - Open an already-initialized store without taking the write lock, so read-only commands (`status`, `search`, `get`, `query`) and MCP startup no longer wait out `busy_timeout` and fail while `qmd update` or `qmd embed` is writing (#1133).
 - Keep local embedding inputs in a single evaluation batch so pooled embeddings cover the full input (#1121). Run `qmd embed --force` to refresh existing vectors.
 
+### Added (qmd fork: vLLM backend, serve tuning)
+- `qmd serve` now supports a `vllm` backend (`--backend vllm`). Embeddings are
+  served via VLLM's OpenAI-compatible `/v1/embeddings` (real CUDA throughput on
+  GPUs where `node-llama-cpp` has no CUDA prebuilt, e.g. ARM DGX), with a
+  transparent fallback to local node-llama-cpp if VLLM is unreachable. Rerank
+  and query expansion always use the local node-llama-cpp fallback.
+- `qmd serve` local backend now eagerly pre-loads the embedding model at startup
+  and logs the *actual* runtime accelerator + offload state (surfacing silent
+  CPU fallback immediately instead of mid-run). `/health` now reports `device`
+  (gpu, gpuOffloading, gpuDevices, vram).
+- New `--gpu <mode>` and `--gpu-layers <n>` flags on `qmd serve`, plus a
+  `QMD_GPU_LAYERS` env var / `gpuLayers` config option to cap model offload
+  layer count (useful for partial offload under VRAM contention).
+- Embedding chunk size/overlap are now configurable: `qmd embed --chunk-size
+  <tokens> --chunk-overlap <tokens>`, or `QMD_CHUNK_SIZE_TOKENS` /
+  `QMD_CHUNK_OVERLAP_TOKENS`. A change is tracked in the embedding fingerprint,
+  so altering these automatically re-embeds affected documents.
+- Embedding compute batch size is now configurable via `QMD_EMBED_BATCH_SIZE`
+  (default 512), passed to llama.cpp's embedding context so it processes many
+  tokens per matmul instead of one at a time — a notable GPU throughput win.
+- `qmd serve` exposes a `GET /debug` endpoint that runs a real inference probe
+  on the embed context and reports the VRAM working-set delta, making it
+  decisive whether the embed model is genuinely resident and running on GPU
+  (tens/hundreds of MiB) or on CPU (~0).
+- For the `vllm` backend, reranking and query expansion can now be routed
+  through VLLM too: `--rerank-url` (`/v1/rerank`, Cohere API) and `--expand-url`
+  (`/v1/chat/completions`), or `QMD_VLLM_RERANK_URL`/`QMD_VLLM_EXPAND_URL`.
+  Both fall back to local node-llama-cpp when unconfigured or on failure.
+- The remote client (`RemoteLLM`) now retries transient network/socket failures
+  (`SocketError`, dropped connections, ECONNRESET) with backoff instead of
+  crashing, hardening against intermittent server drops under load.
+
 ## [2.9.0] - 2026-11-17
 
 QMD adds document processors, metadata filtering, and remote model support.
@@ -615,6 +647,7 @@ shutdown.
   reached, remaining document batches are skipped as before, so re-running
   `qmd embed` continues where it left off.
 
+
 ### Documentation
 
 - README: added a "Configuring `index.yml`" section documenting the full config
@@ -882,6 +915,15 @@ embedding stability, BM25 accuracy, and cross-platform launcher issues.
 
 ### Changes
 
+- **Remote model server** (`qmd serve`): HTTP server for embedding,
+  reranking, and query expansion. Supports `local` (node-llama-cpp)
+  and `rkllama` (Rockchip NPU) backends.
+- **Index endpoints** on `qmd serve`: `/status`, `/collections`,
+  `/search?q=X`, `/browse` for remote memory browsing. Enables
+  TinyAgentOS and other tools to access agent memory over HTTP
+  without direct SQLite access.
+- **Batch embedding**: `POST /embed-batch` sends all chunks in one
+  rkllama API call, reducing HTTP overhead.
 - AST-aware chunking for code files via `web-tree-sitter`. Supported
   languages: TypeScript/JavaScript, Python, Go, and Rust. Code files
   are chunked at function, class, and import boundaries instead of

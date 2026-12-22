@@ -27,6 +27,7 @@ import {
   estimateEmbedContextMB,
   BASELINE_EMBED_CONTEXT_MB,
   EMBED_POOL_RERANK_RESERVE_MB,
+  resolveGpuLayers,
   resolveEmbedModel,
   resolveGenerateModel,
   resolveRerankModel,
@@ -400,6 +401,80 @@ describe("QMD_LLAMA_GPU resolution", () => {
       expect(String(stderrSpy.mock.calls[0]?.[0] || "")).toContain("QMD_LLAMA_GPU");
     } finally {
       stderrSpy.mockRestore();
+    }
+  });
+});
+
+describe("QMD_GPU_LAYERS resolution", () => {
+  test("returns undefined (library default) when unset", () => {
+    const prev = process.env.QMD_GPU_LAYERS;
+    delete process.env.QMD_GPU_LAYERS;
+    try {
+      expect(resolveGpuLayers()).toBeUndefined();
+    } finally {
+      if (prev === undefined) delete process.env.QMD_GPU_LAYERS;
+      else process.env.QMD_GPU_LAYERS = prev;
+    }
+  });
+
+  test("explicit config value wins over env", () => {
+    const prev = process.env.QMD_GPU_LAYERS;
+    process.env.QMD_GPU_LAYERS = "99";
+    try {
+      expect(resolveGpuLayers(10)).toBe(10);
+    } finally {
+      if (prev === undefined) delete process.env.QMD_GPU_LAYERS;
+      else process.env.QMD_GPU_LAYERS = prev;
+    }
+  });
+
+  test("accepts 0 (CPU only)", () => {
+    const prev = process.env.QMD_GPU_LAYERS;
+    delete process.env.QMD_GPU_LAYERS;
+    try {
+      expect(resolveGpuLayers(0)).toBe(0);
+    } finally {
+      if (prev === undefined) delete process.env.QMD_GPU_LAYERS;
+      else process.env.QMD_GPU_LAYERS = prev;
+    }
+  });
+
+  test("reads QMD_GPU_LAYERS env var", () => {
+    const prev = process.env.QMD_GPU_LAYERS;
+    process.env.QMD_GPU_LAYERS = "16";
+    try {
+      expect(resolveGpuLayers()).toBe(16);
+    } finally {
+      if (prev === undefined) delete process.env.QMD_GPU_LAYERS;
+      else process.env.QMD_GPU_LAYERS = prev;
+    }
+  });
+
+  test("rejects invalid explicit value and falls back to default", () => {
+    const prev = process.env.QMD_GPU_LAYERS;
+    delete process.env.QMD_GPU_LAYERS;
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      expect(resolveGpuLayers(3.5)).toBeUndefined();
+      expect(String(stderrSpy.mock.calls[0]?.[0] || "")).toContain("gpuLayers");
+    } finally {
+      stderrSpy.mockRestore();
+      if (prev === undefined) delete process.env.QMD_GPU_LAYERS;
+      else process.env.QMD_GPU_LAYERS = prev;
+    }
+  });
+
+  test("rejects invalid env value and falls back to default", () => {
+    const prev = process.env.QMD_GPU_LAYERS;
+    process.env.QMD_GPU_LAYERS = "abc";
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      expect(resolveGpuLayers()).toBeUndefined();
+      expect(String(stderrSpy.mock.calls[0]?.[0] || "")).toContain("QMD_GPU_LAYERS");
+    } finally {
+      stderrSpy.mockRestore();
+      if (prev === undefined) delete process.env.QMD_GPU_LAYERS;
+      else process.env.QMD_GPU_LAYERS = prev;
     }
   });
 });

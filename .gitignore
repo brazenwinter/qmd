@@ -19,3 +19,6 @@ texts/
 finetune/outputs/
 finetune/data/train/
 .claude/
+
+# AppleDouble / macOS resource forks
+._*
