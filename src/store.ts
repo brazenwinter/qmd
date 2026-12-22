@@ -7555,7 +7555,19 @@ export async function vectorSearchQuery(
 
   // Run original + vec/hyde expanded through vector, sequentially — concurrent embed() hangs
   const embedModel = getLlm(store).embedModelName;
-  const queryTexts = [query, ...vecExpanded.map(q => q.query)];
+  // Same cap as hybridQuery: every vector query is a full sqlite-vec scan.
+  // Keep the original, vec lines in expansion order and the first hyde line,
+  // emitted in their original order. QMD_MAX_VEC_QUERIES raises the cap.
+  const vecCapRaw = Number(process.env.QMD_MAX_VEC_QUERIES ?? "");
+  const maxVecQueries = Number.isFinite(vecCapRaw) && vecCapRaw >= 1 ? Math.floor(vecCapRaw) : 4;
+  const keep = new Set<number>();
+  let budget = Math.max(0, maxVecQueries - 1);
+  const hydeIdx = vecExpanded.findIndex(q => q.type === 'hyde');
+  if (hydeIdx !== -1 && budget > 0) { keep.add(hydeIdx); budget--; }
+  for (let i = 0; i < vecExpanded.length && budget > 0; i++) {
+    if (vecExpanded[i]!.type === 'vec') { keep.add(i); budget--; }
+  }
+  const queryTexts = [query, ...vecExpanded.filter((_, i) => keep.has(i)).map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
   for (const q of queryTexts) {
     const vecResults = await store.searchVec(q, embedModel, limit, collection, undefined, undefined, filter);
