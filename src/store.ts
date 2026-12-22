@@ -2067,8 +2067,23 @@ const UNTRUSTED_SYNC_MTIME = -1;
 
 /**
  * Maximum file size to index — prevents OOM on accidental binary inclusion.
+ *
+ * Configurable via QMD_REINDEX_MAX_FILE_MB (default 10). Raising it lets
+ * large evidence files (e.g. multi-MB GeoJSON) stay indexed; lowering it
+ * keeps more of them out. Files above the limit are RETIRED from the index
+ * (deactivated + vectors dropped), not merely skipped, so this is a
+ * destructive threshold rather than a silent one.
  */
-export const REINDEX_MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+function resolveReindexMaxFileSize(): number {
+  const raw = process.env.QMD_REINDEX_MAX_FILE_MB;
+  if (raw !== undefined && raw !== "") {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n * 1024 * 1024);
+  }
+  return 10 * 1024 * 1024; // 10MB default
+}
+
+export const REINDEX_MAX_FILE_SIZE = resolveReindexMaxFileSize();
 
 /**
  * Deactivate a previously indexed file that can no longer be indexed (it
