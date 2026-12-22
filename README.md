@@ -1146,6 +1146,54 @@ QMD_SERVER=http://your-host:7832 qmd query "how does auth work"
 qmd query --server http://your-host:7832 "search terms"
 ```
 
+### Backends
+
+`qmd serve` supports three backends:
+
+| Backend | Embeddings | Rerank / Expand | Use when |
+|---------|-----------|-----------------|----------|
+| `local` (default) | node-llama-cpp (GGUF) | node-llama-cpp | you can compile a GPU build of llama.cpp |
+| `ollama` | Ollama `/api/embed` | via Ollama models | you already run Ollama/rkllama |
+| `vllm` | VLLM `/v1/embeddings` | local node-llama-cpp fallback | you run VLLM on the GPU and need real CUDA throughput |
+
+#### VLLM backend (recommended for DGX / Grace-Blackwell)
+
+On GPUs where `node-llama-cpp` has no prebuilt CUDA binary (e.g. ARM `linux-arm64` DGX), embeddings can be served by **VLLM**, which runs CUDA correctly and batches efficiently on the same GPU you already use. `qmd serve` proxies `/embed` and `/embed-batch` to VLLM's OpenAI-compatible endpoint, and falls back to local node-llama-cpp if VLLM is unreachable:
+
+```sh
+# 1. Serve an embedding model with VLLM (HF format, not GGUF)
+vllm serve Qwen/Qwen3-Embedding-0.6B --port 8000
+
+# 2. Point qmd serve at it. Embeddings → VLLM; rerank/expand → local node-llama-cpp.
+QMD_EMBED_MODEL=hf:Qwen/Qwen3-Embedding-0.6B-GGUF/... \
+  qmd serve --backend vllm --backend-url http://127.0.0.1:8000
+
+# 3. Clients are unchanged
+QMD_SERVER=http://your-host:7832 qmd embed
+```
+
+Embedding searches that hit VLLM use the OpenAI `/v1/embeddings` endpoint; if VLLM is down or returns empty, `qmd serve` transparently falls back to node-llama-cpp for that request.
+
+#### Compiling a CUDA build of llama.cpp (Option A)
+
+If you'd rather keep everything on node-llama-cpp but want actual GPU offload (e.g. on a DGX where only the ARM-CPU prebuilt is installed), compile llama.cpp from source with CUDA:
+
+```sh
+cd ~/qmd-remote
+# Ensure the CUDA toolkit is present (nvcc -V). On the DGX you may need:
+#   apt install nvidia-cuda-toolkit   # or NVIDIA-provided container
+bunx node-llama-cpp source download
+bunx node-llama-cpp build --gpu cuda
+```
+
+This replaces the `linux-arm64` CPU binding with a CUDA-enabled build. Then run:
+
+```sh
+QMD_LLAMA_GPU=cuda QMD_GPU_LAYERS=16 node dist/cli/qmd.js serve
+```
+
+> **Why the default is slow on some GPUs:** bundled `node-llama-cpp` prebuilts are CPU-only on `linux-arm64` unless a separate CUDA prebuilt exists/compiles. Without the CUDA build, a 0.6B f16 embed model runs entirely on CPU cores — which is exactly the "hundreds of % CPU, ~80 kbit/s" symptom. The `vllm` backend sidesteps this by reusing a GPU-native server.
+
 ### Server Endpoints
 
 | Endpoint | Method | Description |

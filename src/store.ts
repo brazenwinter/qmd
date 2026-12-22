@@ -67,13 +67,111 @@ export const CHUNK_OVERLAP_CHARS = CHUNK_OVERLAP_TOKENS * 4;  // 540 chars
 export const CHUNK_WINDOW_TOKENS = 200;
 export const CHUNK_WINDOW_CHARS = CHUNK_WINDOW_TOKENS * 4;  // 800 chars
 
-export function getEmbeddingFingerprint(model: string = DEFAULT_EMBED_MODEL): string {
+/**
+ * Resolve the embedding chunk size in tokens.
+ * Priority: explicit option > QMD_CHUNK_SIZE_TOKENS env > default (900).
+ */
+export function resolveChunkSizeTokens(explicit?: number): number {
+  const envValue = process.env.QMD_CHUNK_SIZE_TOKENS?.trim();
+  let candidate: number | undefined = explicit;
+  if (candidate === undefined && envValue) {
+    const parsed = Number(envValue);
+    if (Number.isInteger(parsed) && parsed > 0) candidate = parsed;
+    else process.stderr.write(`QMD Warning: invalid QMD_CHUNK_SIZE_TOKENS="${envValue}", using default ${CHUNK_SIZE_TOKENS}.\n`);
+  }
+  if (candidate === undefined) return CHUNK_SIZE_TOKENS;
+  if (!Number.isInteger(candidate) || candidate <= 0) {
+    process.stderr.write(`QMD Warning: invalid chunkSizeTokens="${explicit}", using default ${CHUNK_SIZE_TOKENS}.\n`);
+    return CHUNK_SIZE_TOKENS;
+  }
+  return candidate;
+}
+
+/**
+ * Resolve the chunk overlap in tokens.
+ * Priority: explicit option > QMD_CHUNK_OVERLAP_TOKENS env > 15% of chunk size.
+ * Must be < chunkSize.
+ */
+export function resolveChunkOverlapTokens(chunkSize: number, explicit?: number): number {
+  const envValue = process.env.QMD_CHUNK_OVERLAP_TOKENS?.trim();
+  let candidate: number | undefined = explicit;
+  if (candidate === undefined && envValue) {
+    const parsed = Number(envValue);
+    if (Number.isInteger(parsed) && parsed >= 0) candidate = parsed;
+    else process.stderr.write(`QMD Warning: invalid QMD_CHUNK_OVERLAP_TOKENS="${envValue}", using default overlap.\n`);
+  }
+  const fallback = Math.floor(chunkSize * 0.15);
+  if (candidate === undefined) return Math.min(fallback, chunkSize - 1);
+  if (!Number.isInteger(candidate) || candidate < 0 || candidate >= chunkSize) {
+    process.stderr.write(`QMD Warning: invalid chunkOverlapTokens="${explicit}" (must be 0..<chunkSize), using default overlap.\n`);
+    return Math.min(fallback, chunkSize - 1);
+  }
+  return candidate;
+}
+
+/**
+ * Resolve the number of chunks sent per embedding request (client-side).
+ * Larger batches cut per-request network round-trips for remote backends.
+ * Default 32; override with QMD_EMBED_BATCH_SIZE.
+ */
+export function resolveEmbedBatchSize(): number {
+  const envValue = process.env.QMD_EMBED_BATCH_SIZE?.trim();
+  if (!envValue) return 32;
+  const parsed = Number(envValue);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    process.stderr.write(`QMD Warning: invalid QMD_EMBED_BATCH_SIZE="${envValue}", using default 32.\n`);
+    return 32;
+  }
+  return parsed;
+}
+
+/**
+ * Number of embedding chunk-batches to run in flight (pipelined) against the
+ * backend. For fast remote backends (VLLM) this overlaps network + server time;
+ * for CPU/llama backends lower is kinder to memory. Default 4; override with
+ * QMD_EMBED_CONCURRENCY. Clamped to a sane ceiling.
+ */
+export function resolveEmbedConcurrency(): number {
+  const envValue = process.env.QMD_EMBED_CONCURRENCY?.trim();
+  const parsed = envValue ? Number(envValue) : 4;
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    process.stderr.write(`QMD Warning: invalid QMD_EMBED_CONCURRENCY="${envValue}", using default 4.\n`);
+    return 4;
+  }
+  return Math.min(parsed, 16);
+}
+
+/**
+ * Number of documents to chunk concurrently. Chunking is NOT CPU-bound: each
+ * chunk requires a sequential `await llm.tokenize()` network round-trip to the
+ * model server, so a serial doc loop spends nearly all its time waiting on
+ * I/O (measured 2026-10-31: 0.4% of one core while embedding progressed).
+ * Fanning out across documents overlaps those waits without threads or
+ * worker_threads — plain async concurrency, same shape as embed concurrency.
+ * Default 8; override with QMD_CHUNK_CONCURRENCY. Clamped to a sane ceiling.
+ * Set to 1 to restore the original strictly-serial behaviour.
+ */
+export function resolveChunkConcurrency(): number {
+  const envValue = process.env.QMD_CHUNK_CONCURRENCY?.trim();
+  const parsed = envValue ? Number(envValue) : 8;
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    process.stderr.write(`QMD Warning: invalid QMD_CHUNK_CONCURRENCY="${envValue}", using default 8.\n`);
+    return 8;
+  }
+  return Math.min(parsed, 32);
+}
+
+export function getEmbeddingFingerprint(
+  model: string = DEFAULT_EMBED_MODEL,
+  chunkSize: number = CHUNK_SIZE_TOKENS,
+  chunkOverlap: number = CHUNK_OVERLAP_TOKENS,
+): string {
   const significant = [
     `model:${model}`,
     `query:${formatQueryForEmbedding(EMBED_FINGERPRINT_PROBE_QUERY, model)}`,
     `doc:${formatDocForEmbedding(EMBED_FINGERPRINT_PROBE_DOC, EMBED_FINGERPRINT_PROBE_TITLE, model)}`,
-    `chunk_tokens:${CHUNK_SIZE_TOKENS}`,
-    `chunk_overlap_tokens:${CHUNK_OVERLAP_TOKENS}`,
+    `chunk_tokens:${chunkSize}`,
+    `chunk_overlap_tokens:${chunkOverlap}`,
   ].join("\n");
   return createHash("sha256").update(significant).digest("hex").slice(0, 6);
 }
@@ -1414,6 +1512,17 @@ export type EmbedOptions = {
   maxDocsPerBatch?: number;
   maxBatchBytes?: number;
   chunkStrategy?: ChunkStrategy;
+  /**
+   * Chunk size in tokens for embedding. Overrides the default (CHUNK_SIZE_TOKENS).
+   * Must be <= the embedding model's context window minus overhead, otherwise
+   * chunks are truncated by truncateToContextSize. Can also be set via QMD_CHUNK_SIZE_TOKENS.
+   */
+  chunkSizeTokens?: number;
+  /**
+   * Overlap between chunks, in tokens. Must be < chunkSizeTokens. Defaults to 15%.
+   * Can also be set via QMD_CHUNK_OVERLAP_TOKENS.
+   */
+  chunkOverlapTokens?: number;
   onProgress?: (info: EmbedProgress) => void;
 };
 
@@ -1502,9 +1611,15 @@ function withLazyContentVectorMigration<T>(db: Database, operation: () => T): T 
   }
 }
 
-function getPendingEmbeddingDocs(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): PendingEmbeddingDoc[] {
+function getPendingEmbeddingDocs(
+  db: Database,
+  collection?: string,
+  model: string = DEFAULT_EMBED_MODEL,
+  chunkSize: number = CHUNK_SIZE_TOKENS,
+  chunkOverlap: number = CHUNK_OVERLAP_TOKENS,
+): PendingEmbeddingDoc[] {
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
-  const fingerprint = getEmbeddingFingerprint(model);
+  const fingerprint = getEmbeddingFingerprint(model, chunkSize, chunkOverlap);
   return withLazyContentVectorMigration(db, () => {
     const stmt = db.prepare(`
       SELECT d.hash, MIN(d.path) as path, length(CAST(c.doc AS BLOB)) as bytes
@@ -1586,7 +1701,11 @@ export async function generateEmbeddings(
   const db = store.db;
   const llm = getLlm(store);
   const model = options?.model ?? llm.embedModelName ?? DEFAULT_EMBED_MODEL;
-  const fingerprint = getEmbeddingFingerprint(model);
+  // Resolve chunk size/overlap once so the fingerprint (used for "pending"
+  // detection and stored metadata) stays consistent with the actual chunking.
+  const chunkSize = resolveChunkSizeTokens(options?.chunkSizeTokens);
+  const chunkOverlap = resolveChunkOverlapTokens(chunkSize, options?.chunkOverlapTokens);
+  const fingerprint = getEmbeddingFingerprint(model, chunkSize, chunkOverlap);
   const now = new Date().toISOString();
   const { maxDocsPerBatch, maxBatchBytes } = resolveEmbedOptions(options);
   const encoder = new TextEncoder();
@@ -1595,7 +1714,7 @@ export async function generateEmbeddings(
     clearAllEmbeddings(db, options?.collection);
   }
 
-  const docsToEmbed = getPendingEmbeddingDocs(db, options?.collection, model);
+  const docsToEmbed = getPendingEmbeddingDocs(db, options?.collection, model, chunkSize, chunkOverlap);
 
   if (docsToEmbed.length === 0) {
     return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
@@ -1613,7 +1732,10 @@ export async function generateEmbeddings(
     let bytesProcessed = 0;
     let totalChunks = 0;
     let vectorTableInitialized = false;
-    const BATCH_SIZE = 32;
+    // Chunks sent per embed request (POST /embed-batch). Larger batches
+    // amortize network round-trips for remote (VLLM) backends. Configurable via
+    // QMD_EMBED_BATCH_SIZE; defaults to 32 for memory predictability.
+    const BATCH_SIZE = resolveEmbedBatchSize();
     const RETRY_AFTER_SUCCESSFUL_CHUNKS = 64;
     const MAX_RETRY_ATTEMPTS = 3;
     const failures = new Map<string, EmbedFailure>();
@@ -1699,22 +1821,60 @@ export async function generateEmbeddings(
       const expectedChunksByHash = new Map<string, number>();
       const batchBytes = batchMeta.reduce((sum, doc) => sum + Math.max(0, doc.bytes), 0);
 
-      for (const doc of batchDocs) {
-        if (!doc.body.trim()) continue;
+      // Chunk documents with bounded concurrency. Chunking is dominated by
+      // sequential `await llm.tokenize()` round-trips per chunk, so overlapping
+      // documents removes the serial I/O stall without threads. Results are
+      // collected per document and appended in the ORIGINAL doc order below so
+      // output stays deterministic (chunk order must not vary run to run).
+      const chunkConcurrency = resolveChunkConcurrency();
+      const chunkableDocs = batchDocs.filter((doc) => doc.body.trim());
+      const chunkResults: Array<{
+        hash: string;
+        path: string;
+        title: string;
+        chunks: Awaited<ReturnType<typeof chunkDocumentByTokens>>;
+      } | null> = new Array(chunkableDocs.length).fill(null);
 
-        const title = extractTitle(doc.body, doc.path);
-        const chunks = await chunkDocumentByTokens(
-          doc.body,
-          undefined, undefined, undefined,
-          doc.path,
-          options?.chunkStrategy,
-          session.signal,
+      if (chunkableDocs.length > 0) {
+        let chunkCursor = 0;
+        const chunkWorker = async () => {
+          while (true) {
+            const idx = chunkCursor++;
+            if (idx >= chunkableDocs.length) break;
+            if (!session.isValid) break;
+            const doc = chunkableDocs[idx]!;
+            const title = extractTitle(doc.body, doc.path);
+            try {
+              const chunks = await chunkDocumentByTokens(
+                doc.body,
+                chunkSize, chunkOverlap, undefined,
+                doc.path,
+                options?.chunkStrategy,
+                session.signal,
+              );
+              chunkResults[idx] = { hash: doc.hash, path: doc.path, title, chunks };
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : String(error);
+              process.stderr.write(`QMD Warning: chunking failed for ${doc.path}: ${reason}\n`);
+              chunkResults[idx] = { hash: doc.hash, path: doc.path, title, chunks: [] };
+            }
+          }
+        };
+        const chunkWorkers = Array.from(
+          { length: Math.min(chunkConcurrency, chunkableDocs.length) },
+          () => chunkWorker(),
         );
+        await Promise.all(chunkWorkers);
+      }
 
+      // Append in deterministic (original document) order.
+      for (const entry of chunkResults) {
+        if (!entry) continue;
+        const { hash, path, title, chunks } = entry;
         for (let seq = 0; seq < chunks.length; seq++) {
           batchChunks.push({
-            hash: doc.hash,
-            path: doc.path,
+            hash,
+            path,
             title,
             text: chunks[seq]!.text,
             seq,
@@ -1724,7 +1884,7 @@ export async function generateEmbeddings(
             expectedTotalChunks: chunks.length,
           });
         }
-        expectedChunksByHash.set(doc.hash, chunks.length);
+        expectedChunksByHash.set(hash, chunks.length);
       }
 
       totalChunks += batchChunks.length;
@@ -1749,73 +1909,91 @@ export async function generateEmbeddings(
       const totalBatchChunkBytes = batchChunks.reduce((sum, chunk) => sum + chunk.bytes, 0);
       let batchChunkBytesProcessed = 0;
 
+      // Pipeline the chunk-batches with bounded concurrency. Serial embedding
+      // starves fast backends (esp. VLLM's /v2/embed, which reports tens of
+      // thousands of tokens/s but sits idle between sequential round-trips).
+      // Running several embedBatch calls in flight overlaps network + server
+      // time across batches. Concurrency is capped (CHUNK_EMBED_CONCURRENCY,
+      // env-tunable via QMD_EMBED_CONCURRENCY, default 4) to bound memory and
+      // avoid overwhelming the server.
+      const embedConcurrency = resolveEmbedConcurrency();
+      const chunkBatches: { start: number; chunks: typeof batchChunks }[] = [];
       for (let batchStart = 0; batchStart < batchChunks.length; batchStart += BATCH_SIZE) {
-        // Abort early if session has been invalidated (e.g. max duration exceeded)
-        if (!session.isValid) {
-          const remainingChunks = batchChunks.slice(batchStart);
-          for (const chunk of remainingChunks) recordFailure(chunk, "LLM session expired before embedding chunk");
-          console.warn(`⚠ Session expired — skipping ${remainingChunks.length} remaining chunks`);
-          break;
-        }
-
-        // Abort early if active error rate is too high (>80% of attempted chunks failed)
-        const processed = chunksEmbedded + activeErrorCount();
-        if (processed >= BATCH_SIZE && activeErrorCount() > processed * 0.8) {
-          const remainingChunks = batchChunks.slice(batchStart);
-          for (const chunk of remainingChunks) recordFailure(chunk, "embedding aborted because error rate was too high");
-          console.warn(`⚠ Error rate too high (${activeErrorCount()}/${processed}) — aborting embedding`);
-          break;
-        }
-
-        const batchEnd = Math.min(batchStart + BATCH_SIZE, batchChunks.length);
-        const chunkBatch = batchChunks.slice(batchStart, batchEnd);
-        const texts = chunkBatch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title, embedModelUri));
-
-        try {
-          const embeddings = await session.embedBatch(texts, { model });
-          for (let i = 0; i < chunkBatch.length; i++) {
-            const chunk = chunkBatch[i]!;
-            const embedding = embeddings[i];
-            if (embedding) {
-              insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
-              chunksEmbedded++;
-              successesSinceRetry++;
-              clearFailure(chunk);
-            } else {
-              recordFailure(chunk, "batch embedding returned no vector");
-            }
-            batchChunkBytesProcessed += chunk.bytes;
-          }
-          await retryFailedChunks();
-        } catch (error) {
-          // Batch failed — try individual embeddings as fallback. If an
-          // individual retry succeeds, any prior failure for that chunk is
-          // cleared, so the visible error count reflects outstanding failures.
-          const batchReason = reasonFromError(error);
-          if (!session.isValid) {
-            for (const chunk of chunkBatch) recordFailure(chunk, `batch failed and session expired: ${batchReason}`);
-            batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
-          } else {
-            for (const chunk of chunkBatch) {
-              await tryEmbedChunk(chunk);
-              batchChunkBytesProcessed += chunk.bytes;
-              await retryFailedChunks();
-            }
-          }
-        }
-
-        const proportionalBytes = totalBatchChunkBytes === 0
-          ? batchBytes
-          : Math.min(batchBytes, Math.round((batchChunkBytesProcessed / totalBatchChunkBytes) * batchBytes));
-        options?.onProgress?.({
-          chunksEmbedded,
-          totalChunks,
-          bytesProcessed: bytesProcessed + proportionalBytes,
-          totalBytes,
-          errors: activeErrorCount(),
-          failures: failureList(),
+        chunkBatches.push({
+          start: batchStart,
+          chunks: batchChunks.slice(batchStart, Math.min(batchStart + BATCH_SIZE, batchChunks.length)),
         });
       }
+
+      let cursor = 0;
+      const processOne = async (): Promise<void> => {
+        while (true) {
+          const idx = cursor++;
+          if (idx >= chunkBatches.length) break;
+          const { chunks: chunkBatch } = chunkBatches[idx]!;
+
+          // Abort early if session has been invalidated (e.g. max duration exceeded)
+          if (!session.isValid) {
+            for (const chunk of chunkBatch) recordFailure(chunk, "LLM session expired before embedding chunk");
+            break;
+          }
+
+          // Abort early if active error rate is too high (>80% of attempted chunks failed)
+          const processed = chunksEmbedded + activeErrorCount();
+          if (processed >= BATCH_SIZE && activeErrorCount() > processed * 0.8) {
+            for (const chunk of chunkBatch) recordFailure(chunk, "embedding aborted because error rate was too high");
+            break;
+          }
+
+          const texts = chunkBatch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title, embedModelUri));
+
+          try {
+            const embeddings = await session.embedBatch(texts, { model });
+            for (let i = 0; i < chunkBatch.length; i++) {
+              const chunk = chunkBatch[i]!;
+              const embedding = embeddings[i];
+              if (embedding) {
+                insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now, chunk.expectedTotalChunks, fingerprint);
+                chunksEmbedded++;
+                successesSinceRetry++;
+                clearFailure(chunk);
+              } else {
+                recordFailure(chunk, "batch embedding returned no vector");
+              }
+              batchChunkBytesProcessed += chunk.bytes;
+            }
+            await retryFailedChunks();
+          } catch (error) {
+            // Batch failed — try individual embeddings as fallback.
+            const batchReason = reasonFromError(error);
+            if (!session.isValid) {
+              for (const chunk of chunkBatch) recordFailure(chunk, `batch failed and session expired: ${batchReason}`);
+              batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
+            } else {
+              for (const chunk of chunkBatch) {
+                await tryEmbedChunk(chunk);
+                batchChunkBytesProcessed += chunk.bytes;
+                await retryFailedChunks();
+              }
+            }
+          }
+
+          const proportionalBytes = totalBatchChunkBytes === 0
+            ? batchBytes
+            : Math.min(batchBytes, Math.round((batchChunkBytesProcessed / totalBatchChunkBytes) * batchBytes));
+          options?.onProgress?.({
+            chunksEmbedded,
+            totalChunks,
+            bytesProcessed: bytesProcessed + proportionalBytes,
+            totalBytes,
+            errors: activeErrorCount(),
+            failures: failureList(),
+          });
+        }
+      };
+
+      const workers = Array.from({ length: Math.min(embedConcurrency, chunkBatches.length) }, () => processOne());
+      await Promise.all(workers);
 
       await retryFailedChunks(true);
 
@@ -2120,9 +2298,19 @@ export type IndexStatus = {
 // Index health
 // =============================================================================
 
-export function getHashesNeedingEmbedding(db: Database, collection?: string, model: string = DEFAULT_EMBED_MODEL): number {
+export function getHashesNeedingEmbedding(
+  db: Database,
+  collection?: string,
+  model: string = DEFAULT_EMBED_MODEL,
+  chunkSize: number = resolveChunkSizeTokens(),
+  chunkOverlap: number = resolveChunkOverlapTokens(chunkSize),
+): number {
+  // Both defaults resolve from QMD_CHUNK_SIZE_TOKENS / QMD_CHUNK_OVERLAP_TOKENS
+  // so this gauge counts the SAME fingerprint that `qmd embed` writes. Using
+  // the compile-time constants here made status report a fingerprint no run
+  // ever produced once the wrapper pinned 800 tokens.
   const collectionFilter = collection ? `AND d.collection = ?` : ``;
-  const fingerprint = getEmbeddingFingerprint(model);
+  const fingerprint = getEmbeddingFingerprint(model, chunkSize, chunkOverlap);
   return withLazyContentVectorMigration(db, () => {
     const stmt = db.prepare(`
       SELECT COUNT(DISTINCT d.hash) as count
@@ -2222,6 +2410,10 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(store: Store, model: 
 }
 
 export function getIndexHealth(db: Database, model: string = DEFAULT_EMBED_MODEL): IndexHealthInfo {
+  // Count against the chunk size embed will ACTUALLY use. Defaulting to 900
+  // while QMD_CHUNK_SIZE_TOKENS=800 makes embed write a different fingerprint,
+  // so the gauge reported a number for a fingerprint nothing writes and
+  // undercounted real pending work by roughly half.
   const needsEmbedding = getHashesNeedingEmbedding(db, undefined, model);
   const totalDocs = (db.prepare(`SELECT COUNT(*) as count FROM documents WHERE active = 1`).get() as { count: number }).count;
 

@@ -50,6 +50,7 @@ export interface RemoteLLMConfig {
 export class RemoteLLM implements LLM {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
+  private readonly maxRetries = 3;
   readonly embedModelName: string;
   readonly generateModelName: string;
   readonly rerankModelName: string;
@@ -67,44 +68,81 @@ export class RemoteLLM implements LLM {
 
   // ---- helpers ----------------------------------------------------------
 
+  /**
+   * Determine whether an error is a transient network/socket failure that is
+   * safe to retry (dropped connection, socket closed, ECONNRESET, fetch failed
+   * without an HTTP status). A returned HTTP 4xx/5xx is NOT retried.
+   */
+  private isTransientError(err: unknown): boolean {
+    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    return !/(returned \d{3}|\b4\d\d\b|\b5\d\d\b)/.test(msg)
+      && (
+        msg.includes("socket") ||
+        msg.includes("fetch failed") ||
+        msg.includes("econnreset") ||
+        msg.includes("econnrefused") ||
+        msg.includes("eai_again") ||
+        msg.includes("timeout") ||
+        msg.includes("abort") ||
+        msg.includes("surpass") ||
+        msg.includes("socket hang up")
+      );
+  }
+
   private async post<T>(path: string, body: unknown): Promise<T> {
     const url = `${this.baseUrl}${path}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(`qmd-server ${path} returned ${res.status}: ${text}`);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          // HTTP error status — not transient, don't retry.
+          const text = await res.text().catch(() => "");
+          throw new Error(`qmd-server ${path} returned ${res.status}: ${text}`);
+        }
+        return (await res.json()) as T;
+      } catch (err) {
+        lastErr = err;
+        if (!this.isTransientError(err) || attempt >= this.maxRetries) throw err;
+        // Backoff before retrying a transient failure.
+        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+        process.stderr.write(`QMD Warning: retrying ${path} (attempt ${attempt + 1}) after transient error.\n`);
+      } finally {
+        clearTimeout(timer);
       }
-
-      return (await res.json()) as T;
-    } finally {
-      clearTimeout(timer);
     }
+    throw lastErr;
   }
 
   private async get<T>(path: string): Promise<T> {
     const url = `${this.baseUrl}${path}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-
-    try {
-      const res = await fetch(url, { signal: controller.signal });
-      if (!res.ok) {
-        throw new Error(`qmd-server ${path} returned ${res.status}`);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) {
+          throw new Error(`qmd-server ${path} returned ${res.status}`);
+        }
+        return (await res.json()) as T;
+      } catch (err) {
+        lastErr = err;
+        if (!this.isTransientError(err) || attempt >= this.maxRetries) throw err;
+        await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+        process.stderr.write(`QMD Warning: retrying ${path} (attempt ${attempt + 1}) after transient error.\n`);
+      } finally {
+        clearTimeout(timer);
       }
-      return (await res.json()) as T;
-    } finally {
-      clearTimeout(timer);
     }
+    throw lastErr;
   }
 
   // ---- LLM interface ----------------------------------------------------

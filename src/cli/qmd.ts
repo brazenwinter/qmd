@@ -78,6 +78,8 @@ import {
   generateEmbeddings,
   maybeAdoptLegacyEmbeddingFingerprint,
   syncConfigToDb,
+  resolveChunkSizeTokens,
+  resolveChunkOverlapTokens,
   type ReindexResult,
   type ChunkStrategy,
 } from "../store.js";
@@ -487,6 +489,8 @@ async function showStatus(): Promise<void> {
   const totalDocs = db.prepare(`SELECT COUNT(*) as count FROM documents WHERE active = 1`).get() as { count: number };
   const vectorCount = db.prepare(`SELECT COUNT(*) as count FROM content_vectors`).get() as { count: number };
   const statusEmbedModel = resolveEmbedModelForCli();
+  // Chunk size must match what `qmd embed` will write, otherwise the gauge
+  // counts a different fingerprint and under-reports real pending work.
   const needsEmbedding = getHashesNeedingEmbedding(db, undefined, statusEmbedModel);
 
   // Most recent update across all collections
@@ -1981,7 +1985,7 @@ function resolveModelsForCli(): { embed: string; generate: string; rerank: strin
 async function vectorIndex(
   model: string = resolveEmbedModelForCli(),
   force: boolean = false,
-  batchOptions?: { maxDocsPerBatch?: number; maxBatchBytes?: number; chunkStrategy?: ChunkStrategy; collection?: string },
+  batchOptions?: { maxDocsPerBatch?: number; maxBatchBytes?: number; chunkStrategy?: ChunkStrategy; chunkSizeTokens?: number; chunkOverlapTokens?: number; collection?: string },
 ): Promise<void> {
   const storeInstance = getStore();
   const db = storeInstance.db;
@@ -1991,7 +1995,9 @@ async function vectorIndex(
   }
 
   // Check if there's work to do before starting
-  const hashesToEmbed = getHashesNeedingEmbedding(db, batchOptions?.collection, model);
+  const chunkSize = resolveChunkSizeTokens(batchOptions?.chunkSizeTokens);
+  const chunkOverlap = resolveChunkOverlapTokens(chunkSize, batchOptions?.chunkOverlapTokens);
+  const hashesToEmbed = getHashesNeedingEmbedding(db, batchOptions?.collection, model, chunkSize, chunkOverlap);
   if (hashesToEmbed === 0 && !force) {
     console.log(`${c.green}✓ All content hashes already have embeddings.${c.reset}`);
     closeDb();
@@ -2013,6 +2019,8 @@ async function vectorIndex(
     force,
     model,
     collection: batchOptions?.collection,
+    chunkSizeTokens: batchOptions?.chunkSizeTokens,
+    chunkOverlapTokens: batchOptions?.chunkOverlapTokens,
     maxDocsPerBatch: batchOptions?.maxDocsPerBatch,
     maxBatchBytes: batchOptions?.maxBatchBytes,
     chunkStrategy: batchOptions?.chunkStrategy,
@@ -2866,6 +2874,10 @@ function parseCLI() {
       force: { type: "boolean", short: "f" },
       "max-docs-per-batch": { type: "string" },
       "max-batch-mb": { type: "string" },
+      // Chunking options
+      "chunk-strategy": { type: "string" },  // "regex" (default) or "auto" (AST for code files)
+      "chunk-size": { type: "string" },      // chunk size in tokens (default 900; also QMD_CHUNK_SIZE_TOKENS)
+      "chunk-overlap": { type: "string" },   // chunk overlap in tokens (default 15%; also QMD_CHUNK_OVERLAP_TOKENS)
       // Update options
       pull: { type: "boolean" },  // git pull before update
       refresh: { type: "boolean" },
@@ -2881,8 +2893,6 @@ function parseCLI() {
       "no-rerank": { type: "boolean", default: false },
       "no-gpu": { type: "boolean", default: false },
       intent: { type: "string" },
-      // Chunking options
-      "chunk-strategy": { type: "string" },  // "regex" (default) or "auto" (AST for code files)
       // MCP HTTP transport options
       http: { type: "boolean" },
       daemon: { type: "boolean" },
@@ -2890,9 +2900,14 @@ function parseCLI() {
       // Remote model server options
       server: { type: "string" },  // URL of qmd serve instance (e.g. http://host:7832)
       bind: { type: "string" },    // Bind address for qmd serve (default: 0.0.0.0)
-      backend: { type: "string" }, // Backend for qmd serve: "local" or "ollama"
-      "backend-url": { type: "string" }, // URL of Ollama-compatible server
+      backend: { type: "string" }, // Backend for qmd serve: "local", "ollama", or "vllm"
+      "backend-url": { type: "string" }, // URL of Ollama/VLLM-compatible server
       "rkllama-url": { type: "string" }, // Deprecated alias for --backend-url
+      "rerank-url": { type: "string" }, // For vllm backend: URL of VLLM reranker (/v1/rerank)
+      "expand-url": { type: "string" }, // For vllm backend: URL of VLLM LLM for query expansion
+      // GPU control for qmd serve
+      gpu: { type: "string" },       // GPU backend for llama.cpp (auto/metal/vulkan/cuda/false)
+      "gpu-layers": { type: "string" }, // Layers to offload (0 = CPU only)
     },
     allowPositionals: true,
     strict: false, // Allow unknown options to pass through
@@ -2900,6 +2915,11 @@ function parseCLI() {
 
   if (values["no-gpu"]) {
     process.env.QMD_FORCE_CPU = "1";
+  }
+
+  // Explicit --gpu overrides QMD_LLAMA_GPU (e.g. --gpu cuda).
+  if (typeof values.gpu === "string" && values.gpu.trim() !== "") {
+    process.env.QMD_LLAMA_GPU = values.gpu.trim().toLowerCase();
   }
 
   // Select index name (default: "index"). If no explicit --index is supplied,
@@ -3415,8 +3435,15 @@ function showHelp(): void {
   console.log("  qmd serve [--port 7832] [--bind 0.0.0.0]  - Start model server (local backend)");
   console.log("  qmd serve --backend ollama                - Use Ollama-compatible server");
   console.log("  qmd serve --backend ollama --backend-url http://host:11434");
+  console.log("  qmd serve --backend vllm [--backend-url http://host:8000]");
+  console.log("                          - Embeddings via VLLM /v1/embeddings; rerank/expand");
+  console.log("                            fall back to local node-llama-cpp unless configured");
+  console.log("    --rerank-url <url>      - Point reranking at a VLLM /v1/rerank server (also QMD_VLLM_RERANK_URL)");
+  console.log("    --expand-url <url>      - Point query expansion at a VLLM /v1/chat/completions (also QMD_VLLM_EXPAND_URL)");
+  console.log("    --gpu <mode>            - GPU backend for llama.cpp (auto/metal/vulkan/cuda/false)");
+  console.log("    --gpu-layers <n>        - Offload at most n layers (0 = CPU only); also QMD_GPU_LAYERS");
   console.log("  qmd query --server http://host:7832 <q>   - Use remote models instead of local");
-  console.log("  QMD_SERVER=http://host:7832 qmd query <q> - Same via env var");
+  console.log("  QMD_SERVER=http://host:7832 qmd query <q> - Same via env var");;;
   console.log("");
   console.log("Query syntax (qmd query):");
   console.log("  QMD queries are either a single expand query (no prefix) or a multi-line");
@@ -3482,6 +3509,8 @@ function showHelp(): void {
   console.log("");
   console.log("Embed/query options:");
   console.log("  --chunk-strategy <auto|regex> - Chunking mode (default: regex; auto uses AST for code files)");
+  console.log("  --chunk-size <n>            - Chunk size in tokens for embedding (default 900; also QMD_CHUNK_SIZE_TOKENS)");
+  console.log("  --chunk-overlap <n>         - Chunk overlap in tokens (default 15% of size; also QMD_CHUNK_OVERLAP_TOKENS)");
   console.log("");
   console.log("Multi-get options:");
   console.log("  -l <num>                   - Maximum lines per file");
@@ -3613,11 +3642,15 @@ function collectEnvironmentOverrides(activeModels: { embed: string; generate: st
   addModel("QMD_RERANK_MODEL", "rerank", activeModels.rerank);
   add("QMD_FORCE_CPU", "forces llama.cpp to bypass GPU backends; embeddings/query will be slower but GPU crashes are avoided");
   add("QMD_LLAMA_GPU", "selects llama.cpp GPU backend (metal/cuda/vulkan) or disables GPU when set to false/off/0");
+  add("QMD_GPU_LAYERS", "limits llama.cpp model offloading to this many GPU layers (0 = CPU only)");
   add("QMD_DOCTOR_DEVICE_PROBE", "controls qmd doctor native device probing; 0/off skips GPU probing");
   add("QMD_EMBED_PARALLELISM", "overrides embedding parallel context count; too high can exhaust RAM/VRAM");
   add("QMD_EXPAND_CONTEXT_SIZE", "overrides query expansion context size; larger values use more memory");
   add("QMD_RERANK_CONTEXT_SIZE", "overrides reranker context size; larger values use more memory");
   add("QMD_EMBED_CONTEXT_SIZE", "overrides embed context size; larger values use more memory");
+  add("QMD_EMBED_BATCH_SIZE", "overrides embed compute batch size (tokens per matmul) for llama.cpp — larger is faster on GPU");
+  add("QMD_CHUNK_SIZE_TOKENS", "overrides embedding chunk size in tokens; larger chunks mean fewer, bigger forward passes");
+  add("QMD_CHUNK_OVERLAP_TOKENS", "overrides embedding chunk overlap in tokens; must be < chunk size");
   add("QMD_EDITOR_URI", "overrides clickable editor link template in terminal output");
   add("QMD_SKILLS_DIR", "overrides where qmd skills are discovered from");
   add("QMD_METAL_KEEP_RESIDENCY", "opts back into libggml-metal residency sets on darwin; restores ~0ms perf wins for long-lived processes but re-exposes the static-destructor backtrace dump at process exit (ggml-org/llama.cpp#22593)");
@@ -4428,6 +4461,8 @@ if (isMain) {
         const maxDocsPerBatch = parseEmbedBatchOption("maxDocsPerBatch", cli.values["max-docs-per-batch"]);
         const maxBatchMb = parseEmbedBatchOption("maxBatchBytes", cli.values["max-batch-mb"]);
         const embedChunkStrategy = parseChunkStrategy(cli.values["chunk-strategy"]);
+        const chunkSizeTokens = parseEmbedBatchOption("chunkSizeTokens", cli.values["chunk-size"]);
+        const chunkOverlapTokens = cli.values["chunk-overlap"] === undefined ? undefined : parseEmbedBatchOption("chunkOverlapTokens", cli.values["chunk-overlap"]);
         // Validate -c against configured collections before dispatching, so a
         // typo errors with "Collection not found: X" instead of silently
         // reporting success because no pending docs match a nonexistent name.
@@ -4438,6 +4473,8 @@ if (isMain) {
           maxDocsPerBatch,
           maxBatchBytes: maxBatchMb === undefined ? undefined : maxBatchMb * 1024 * 1024,
           chunkStrategy: embedChunkStrategy,
+          chunkSizeTokens,
+          chunkOverlapTokens,
           collection: embedCollection,
         });
       } catch (error) {
@@ -4522,15 +4559,39 @@ if (isMain) {
       process.removeAllListeners("SIGINT");
       const servePort = Number(cli.values.port) || 7832;
       const serveBind = (cli.values.bind as string) || "0.0.0.0";
-      const serveBackend = ((cli.values.backend as string) || process.env.QMD_SERVE_BACKEND || "local") as "local" | "ollama";
-      const backendUrl = (cli.values["backend-url"] as string) || (cli.values["rkllama-url"] as string) || process.env.RKLLAMA_URL || "http://localhost:11434";
+      const serveBackend = ((cli.values.backend as string) || process.env.QMD_SERVE_BACKEND || "local") as "local" | "ollama" | "vllm";
+      const defaultBackendUrl = serveBackend === "vllm" ? "http://localhost:8000" : "http://localhost:11434";
+      const backendUrl = (cli.values["backend-url"] as string) || (cli.values["rkllama-url"] as string) || process.env.RKLLAMA_URL || defaultBackendUrl;
+
+      // For the vllm backend, the embed model should come from the index config
+      // (index.yml models.embed) unless overridden by QMD_EMBED_MODEL env. This
+      // makes `qmd serve --backend vllm` respect the configured embed model.
+      const embedModelForVllm = process.env.QMD_EMBED_MODEL
+        || (serveBackend === "vllm" ? resolveEmbedModelForCli() : undefined);
+
+      // Optional --gpu-layers override for the local fallback backend.
+      // 0 → force CPU-only inference; N → offload at most N layers.
+      const gpuLayersOpt = (cli.values["gpu-layers"] as string | undefined)?.trim();
+      let gpuLayers: number | undefined;
+      if (gpuLayersOpt) {
+        const parsed = Number(gpuLayersOpt);
+        if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0) {
+          gpuLayers = parsed;
+        } else {
+          process.stderr.write(`QMD Warning: invalid --gpu-layers "${gpuLayersOpt}", ignoring.\n`);
+        }
+      }
+
       await startServer({
         port: servePort,
         bind: serveBind,
         backend: serveBackend,
-        backendUrl: serveBackend === "ollama" ? backendUrl : undefined,
+        backendUrl: serveBackend === "ollama" || serveBackend === "vllm" ? backendUrl : undefined,
+        rerankUrl: serveBackend === "vllm" ? (cli.values["rerank-url"] as string | undefined) : undefined,
+        expandUrl: serveBackend === "vllm" ? (cli.values["expand-url"] as string | undefined) : undefined,
         config: {
-          embedModel: process.env.QMD_EMBED_MODEL || undefined,
+          embedModel: embedModelForVllm,
+          ...(gpuLayers !== undefined ? { gpuLayers } : {}),
         },
       });
       break;

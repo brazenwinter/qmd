@@ -87,12 +87,26 @@ export function isQwen3EmbeddingModel(modelUri: string): boolean {
 }
 
 /**
+ * Detect nomic-embed models. nomic-embed-text-v1.5 REQUIRES the
+ * `search_query:` / `search_document:` task-instruction prefixes (NOT the
+ * older v1 `task: ... | ...` style). WITHOUT them the model returns garbled,
+ * near-random embeddings — producing meaningless vector search results.
+ */
+export function isNomicEmbeddingModel(modelUri: string): boolean {
+  return /nomic.*embed/i.test(modelUri) || /embed.*nomic/i.test(modelUri);
+}
+
+/**
  * Format a query for embedding.
- * Uses nomic-style task prefix format for embeddinggemma (default).
- * Uses Qwen3-Embedding instruct format when a Qwen embedding model is active.
+ * - nomic-embed-text-v1.5: `search_query: <query>` (required task prefix)
+ * - Qwen3-Embedding: Qwen3-style instruction block
+ * - else: legacy `task: search result | query:` (embeddinggemma/nomic v1)
  */
 export function formatQueryForEmbedding(query: string, modelUri?: string): string {
   const uri = modelUri ?? resolveEmbedModel();
+  if (isNomicEmbeddingModel(uri)) {
+    return `search_query: ${query}`;
+  }
   if (isQwen3EmbeddingModel(uri)) {
     return `Instruct: Retrieve relevant documents for the given query\nQuery: ${query}`;
   }
@@ -101,11 +115,15 @@ export function formatQueryForEmbedding(query: string, modelUri?: string): strin
 
 /**
  * Format a document for embedding.
- * Uses nomic-style format with title and text fields (default).
- * Qwen3-Embedding encodes documents as raw text without special prefixes.
+ * - nomic-embed-text-v1.5: `search_document: <text>` (required task prefix)
+ * - Qwen3-Embedding: raw text, no task prefix
+ * - else: legacy `title: ... | text: ...` (embeddinggemma/nomic v1)
  */
 export function formatDocForEmbedding(text: string, title?: string, modelUri?: string): string {
   const uri = modelUri ?? resolveEmbedModel();
+  if (isNomicEmbeddingModel(uri)) {
+    return `search_document: ${text}`;
+  }
   if (isQwen3EmbeddingModel(uri)) {
     // Qwen3-Embedding: documents are raw text, no task prefix
     return title ? `${title}\n${text}` : text;
@@ -606,6 +624,18 @@ export type LlamaCppConfig = {
    * memory reclaim.
    */
   disposeModelsOnInactivity?: boolean;
+  /**
+   * Number of model layers to offload to the GPU (node-llama-cpp `gpuLayers`).
+   *
+   * - `0` disables offloading (equivalent to forcing CPU for the model).
+   * - A positive int offloads only that many layers — useful on shared-memory
+   *   hosts where another process (e.g. VLLM) is already consuming most VRAM
+   *   and a full offload would fail and silently fall back to CPU.
+   * - Omit/undefined to let the library decide (auto/offload all layers).
+   *
+   * Can also be set via the `QMD_GPU_LAYERS` env var.
+   */
+  gpuLayers?: number;
 };
 
 /**
@@ -669,6 +699,34 @@ export function resolveLlamaGpuMode(
   return "auto";
 }
 
+/**
+ * Resolve the number of GPU layers to offload per model.
+ *
+ * Priority: explicit value (from config) > QMD_GPU_LAYERS env var > undefined (library default).
+ *
+ * A value of 0 means "no GPU offloading" (CPU). A positive integer offloads only that
+ * many layers — no upper bound is imposed here because some models have more layers
+ * than others; the caller (or llama.cpp) clamps to the model's actual layer count.
+ */
+export function resolveGpuLayers(explicit?: number): number | undefined {
+  if (explicit !== undefined) {
+    if (explicit === 0) return 0;
+    if (Number.isInteger(explicit) && explicit > 0) return explicit;
+    process.stderr.write(`QMD Warning: invalid gpuLayers="${explicit}", using library default.\n`);
+    return undefined;
+  }
+
+  const envValue = process.env.QMD_GPU_LAYERS?.trim() ?? "";
+  if (!envValue) return undefined;
+
+  const parsed = Number(envValue);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    process.stderr.write(`QMD Warning: invalid QMD_GPU_LAYERS="${envValue}", using library default.\n`);
+    return undefined;
+  }
+  return parsed;
+}
+
 async function disposeWithTimeout(resourceName: string, dispose: () => Promise<void>, timeoutMs = 1000): Promise<void> {
   const timeoutPromise = new Promise<"timeout">((resolve) => {
     setTimeout(() => resolve("timeout"), timeoutMs).unref();
@@ -729,6 +787,7 @@ export class LlamaCpp implements LLM {
   private rerankModelUri: string;
   private modelCacheDir: string;
   private expandContextSize: number;
+  private gpuLayersOverride: number | undefined;
 
   // Ensure we don't load the same model/context concurrently (which can allocate duplicate VRAM).
   private embedModelLoadPromise: Promise<LlamaModel> | null = null;
@@ -756,6 +815,7 @@ export class LlamaCpp implements LLM {
     this.rerankModelUri = resolveRerankModel({ rerank: config.rerankModel });
     this.modelCacheDir = config.modelCacheDir || MODEL_CACHE_DIR;
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
+    this.gpuLayersOverride = resolveGpuLayers(config.gpuLayers);
     this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
     this.disposeModelsOnInactivity = config.disposeModelsOnInactivity ?? false;
   }
@@ -972,6 +1032,13 @@ export class LlamaCpp implements LLM {
   }
 
   private modelLoadOptions(modelPath: string): { modelPath: string; gpuLayers?: number } {
+    // gpuLayers priority:
+    //   1. Explicit config/env override (QMD_GPU_LAYERS / config.gpuLayers).
+    //   2. CPU-forced → gpuLayers: 0.
+    //   3. Otherwise let the library decide (offload all layers).
+    if (this.gpuLayersOverride !== undefined) {
+      return { modelPath, gpuLayers: this.gpuLayersOverride };
+    }
     return {
       modelPath,
       ...(this.isCpuOffloadForced() ? { gpuLayers: 0 } : {}),
@@ -1087,6 +1154,7 @@ export class LlamaCpp implements LLM {
         try {
           this.embedContexts.push(await model.createEmbeddingContext({
             contextSize: LlamaCpp.EMBED_CONTEXT_SIZE,
+            batchSize: LlamaCpp.EMBED_BATCH_SIZE,
             ...(threads > 0 ? { threads } : {}),
           }));
         } catch {
@@ -1195,6 +1263,18 @@ export class LlamaCpp implements LLM {
   private static readonly EMBED_CONTEXT_SIZE: number = (() => {
     const v = parseInt(process.env.QMD_EMBED_CONTEXT_SIZE ?? "", 10);
     return Number.isFinite(v) && v > 0 ? v : 2048;
+  })();
+
+  /**
+   * Batch size for embedding computations (node-llama-cpp `batchSize` on the
+   * embedding context). Larger batches let llama.cpp process many tokens per
+   * GPU/CPU matmul instead of one at a time, which is a large win on GPU.
+   * Default 512 (embeddings are typically < 512 tokens); tweak via
+   * QMD_EMBED_BATCH_SIZE. Must divide cleanly into the context size.
+   */
+  private static readonly EMBED_BATCH_SIZE: number = (() => {
+    const v = parseInt(process.env.QMD_EMBED_BATCH_SIZE ?? "", 10);
+    return Number.isFinite(v) && v > 0 ? v : 512;
   })();
   private async ensureRerankContexts(): Promise<Awaited<ReturnType<LlamaModel["createRankingContext"]>>[]> {
     if (this.rerankContexts.length === 0) {
@@ -1677,6 +1757,27 @@ export class LlamaCpp implements LLM {
     };
   }
 
+  /**
+   * Pre-load the embedding contexts at startup so the GPU/CPU decision and any
+   * offload failure surface immediately (at boot) rather than silently midway
+   * through a client's embed run. Returns true if embedding contexts are ready.
+   *
+   * This is what makes the "silent CPU fallback" visible: `qmd serve` can call
+   * this once at startup and inspect `getDeviceInfo()` afterwards to report the
+   * *actual* runtime device, not just the requested mode.
+   */
+  async warmupEmbedding(): Promise<boolean> {
+    try {
+      await this.ensureEmbedContexts();
+      return true;
+    } catch (err) {
+      process.stderr.write(
+        `QMD Warning: failed to pre-load embedding contexts (${err instanceof Error ? err.message : String(err)}). Models will load lazily on first use.\n`
+      );
+      return false;
+    }
+  }
+
   async dispose(): Promise<void> {
     // Prevent double-dispose
     if (this.disposed) {
@@ -1727,6 +1828,44 @@ export class LlamaCpp implements LLM {
     this.embedContextsCreatePromise = null;
     this.generateModelLoadPromise = null;
     this.rerankModelLoadPromise = null;
+  }
+
+  /**
+   * Runtime embedding diagnostic: reports how the embed model/contexts are
+   * actually deployed. This distinguishes "offload is supported" from "a model
+   * is genuinely resident on GPU memory". Returns the number of embed contexts,
+   * their total VRAM footprint (0 when on CPU), and the loaded model name.
+   */
+  async getEmbedServeInfo(): Promise<{
+    contexts: number;
+    vramUsedMiB: number;
+    modelLoaded: boolean;
+    gpu: string | false;
+  }> {
+    const contexts = this.embedContexts.length;
+    const modelLoaded = !!this.embedModel;
+    const llama = this.llama;
+    if (!llama) {
+      return { contexts, vramUsedMiB: 0, modelLoaded, gpu: false };
+    }
+    const gpu = llama.gpu;
+    let vramUsedMiB = 0;
+    if (gpu && contexts > 0) {
+      try {
+        // Measure the working-set delta attributable to a real inference pass.
+        // Absolute VRAM free is unreliable here because VLLM owns most of the
+        // unified pool; a before/after delta on the embed context is decisive:
+        // on GPU the delta is tens/hundreds of MiB, on CPU it is ~0.
+        const before = await llama.getVramState();
+        const ctx = this.embedContexts[0]!;
+        await ctx.getEmbeddingFor("probe");
+        const after = await llama.getVramState();
+        vramUsedMiB = after.used >= before.used ? (after.used - before.used) / (1024 * 1024) : 0;
+      } catch {
+        // Non-fatal: report what we can.
+      }
+    }
+    return { contexts, vramUsedMiB, modelLoaded, gpu };
   }
 }
 

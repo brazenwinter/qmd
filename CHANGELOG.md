@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Added
+
+- `qmd serve` now supports a `vllm` backend (`--backend vllm`). Embeddings are
+  served via VLLM's OpenAI-compatible `/v1/embeddings` (real CUDA throughput on
+  GPUs where `node-llama-cpp` has no CUDA prebuilt, e.g. ARM DGX), with a
+  transparent fallback to local node-llama-cpp if VLLM is unreachable. Rerank
+  and query expansion always use the local node-llama-cpp fallback.
+- `qmd serve` local backend now eagerly pre-loads the embedding model at startup
+  and logs the *actual* runtime accelerator + offload state (surfacing silent
+  CPU fallback immediately instead of mid-run). `/health` now reports `device`
+  (gpu, gpuOffloading, gpuDevices, vram).
+- New `--gpu <mode>` and `--gpu-layers <n>` flags on `qmd serve`, plus a
+  `QMD_GPU_LAYERS` env var / `gpuLayers` config option to cap model offload
+  layer count (useful for partial offload under VRAM contention).
+- Embedding chunk size/overlap are now configurable: `qmd embed --chunk-size
+  <tokens> --chunk-overlap <tokens>`, or `QMD_CHUNK_SIZE_TOKENS` /
+  `QMD_CHUNK_OVERLAP_TOKENS`. A change is tracked in the embedding fingerprint,
+  so altering these automatically re-embeds affected documents.
+- Embedding compute batch size is now configurable via `QMD_EMBED_BATCH_SIZE`
+  (default 512), passed to llama.cpp's embedding context so it processes many
+  tokens per matmul instead of one at a time — a notable GPU throughput win.
+- `qmd serve` exposes a `GET /debug` endpoint that runs a real inference probe
+  on the embed context and reports the VRAM working-set delta, making it
+  decisive whether the embed model is genuinely resident and running on GPU
+  (tens/hundreds of MiB) or on CPU (~0).
+- For the `vllm` backend, reranking and query expansion can now be routed
+  through VLLM too: `--rerank-url` (`/v1/rerank`, Cohere API) and `--expand-url`
+  (`/v1/chat/completions`), or `QMD_VLLM_RERANK_URL`/`QMD_VLLM_EXPAND_URL`.
+  Both fall back to local node-llama-cpp when unconfigured or on failure.
+- The remote client (`RemoteLLM`) now retries transient network/socket failures
+  (`SocketError`, dropped connections, ECONNRESET) with backoff instead of
+  crashing, hardening against intermittent server drops under load.
+
 ### Documentation
 
 - README: documented collection filtering (`-c` semantics), the `collection
