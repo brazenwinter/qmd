@@ -2945,9 +2945,12 @@ async function embedWithIndexLockHeld(
   const totalDocs = docsToEmbed.length;
   const startTime = Date.now();
 
-  // Use store's LlamaCpp or global singleton, wrapped in a session
+  // Use store's LLM or global singleton, wrapped in a session. This used to be
+  // getLlamaCpp(), which drops to the LOCAL singleton when the store's LLM is
+  // a remote client — so `qmd embed` tried to load a local model file and
+  // failed chunking for every pending document with QMD_SERVER set.
   const embedModelUri = model;
-  const llama = getLlamaCpp(store);
+  const llama = getLlm(store);
 
   // Create a session manager for this llm instance
   const result = await withLLMSessionForLlm(llama, async (session) => {
@@ -3730,7 +3733,7 @@ export async function maybeAdoptLegacyEmbeddingFingerprint(store: Store, model: 
 
   const expectedHashSeq = `${sample.hash}_${sample.seq}`;
   const title = extractTitle(sample.body, sample.path);
-  const llm = getLlamaCpp(store);
+  const llm = getLlm(store);
 
   return await withLLMSessionForLlm(llm, async (session) => {
     const chunks = await chunkDocumentByTokensWithLlm(
@@ -4538,7 +4541,7 @@ function stripUnpairedSurrogates(text: string): string {
  * for supported code files.
  */
 async function chunkDocumentByTokensWithLlm(
-  llm: LlamaCpp,
+  llm: LLM,
   content: string,
   maxTokens: number = CHUNK_SIZE_TOKENS,
   overlapTokens: number = CHUNK_OVERLAP_TOKENS,

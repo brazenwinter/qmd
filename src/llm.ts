@@ -1124,7 +1124,7 @@ class LlmResourceLifecycle {
  */
 const llmLifecycles = new WeakMap<object, LlmResourceLifecycle>();
 
-function lifecycleFor(llm: LlamaCpp): LlmResourceLifecycle {
+function lifecycleFor(llm: LLM): LlmResourceLifecycle {
   let lifecycle = llmLifecycles.get(llm);
   if (!lifecycle) {
     lifecycle = new LlmResourceLifecycle();
@@ -2530,14 +2530,14 @@ export class SessionReleasedError extends Error {
  * unload while the lease is held.
  */
 class LLMSession implements ILLMSession {
-  private llm: LlamaCpp;
+  private llm: LLM;
   private lifecycle: LlmResourceLifecycle;
   private released = false;
   private abortController: AbortController;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private name: string;
 
-  private constructor(llm: LlamaCpp, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
+  private constructor(llm: LLM, lifecycle: LlmResourceLifecycle, options: LLMSessionOptions = {}) {
     this.llm = llm;
     this.lifecycle = lifecycle;
     this.name = options.name || "unnamed";
@@ -2570,7 +2570,7 @@ class LLMSession implements ILLMSession {
    * Parks while an idle unload is disposing resources, so a lease is only ever
    * granted on a ready instance, and rejects once the instance terminates.
    */
-  static async open(llm: LlamaCpp, options: LLMSessionOptions = {}): Promise<LLMSession> {
+  static async open(llm: LLM, options: LLMSessionOptions = {}): Promise<LLMSession> {
     const lifecycle = lifecycleFor(llm);
     await lifecycle.acquireSessionLease();
     try {
@@ -2666,7 +2666,7 @@ class LLMSession implements ILLMSession {
  * callback throws.
  */
 async function runWithSession<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
@@ -2707,7 +2707,7 @@ export async function withLLMSession<T>(
  * not unload resources while the session is open.
  */
 export async function withLLMSessionForLlm<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
