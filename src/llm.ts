@@ -2822,7 +2822,10 @@ export function getActiveRemoteLLM(): LLM | null {
   if (defaultLLM) return defaultLLM;
   const serverUrl = process.env.QMD_SERVER;
   if (serverUrl) {
-    const { RemoteLLM } = require("./llm-remote.js");
+    // ESM: `require` is not defined here. createRequire(import.meta.url) keeps
+    // this synchronous without introducing a static circular import with
+    // llm-remote.ts (which imports runtime constants back from this module).
+    const { RemoteLLM } = llamaCppRequire("./llm-remote.js") as typeof import("./llm-remote.js");
     const remote: LLM = new RemoteLLM({ serverUrl });
     defaultLLM = remote;
     return remote;
