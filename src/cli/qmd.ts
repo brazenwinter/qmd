@@ -130,7 +130,7 @@ import { parseMetadataFilter, parseMetadataMatch, type MetadataFilter, type Meta
 import { hasVectorIndex, storedEmbedding } from "../vec-layout.js";
 import { RemoteEmbedder, isRemoteEmbedModel } from "../remote-embed.js";
 import { JevReranker, isJevModel } from "../jev.js";
-import { disposeDefaultLlamaCpp, getDefaultLlamaCpp, setDefaultLlamaCpp, setDefaultLLM, LlamaCpp, withLLMSession, pullModels, DEFAULT_MODEL_CACHE_DIR, resolveEmbedModel, resolveGenerateModel, resolveRerankModel, resolveModels, inspectGgufFile, isDarwinMetalMitigationActive } from "../llm.js";
+import { disposeDefaultLlamaCpp, getDefaultLlamaCpp, getActiveRemoteLLM, setDefaultLlamaCpp, setDefaultLLM, LlamaCpp, withLLMSession, pullModels, DEFAULT_MODEL_CACHE_DIR, resolveEmbedModel, resolveGenerateModel, resolveRerankModel, resolveModels, inspectGgufFile, isDarwinMetalMitigationActive } from "../llm.js";
 import { RemoteLLM } from "../llm-remote.js";
 import { startServer } from "../serve.js";
 import {
@@ -223,7 +223,10 @@ function getStore(): ReturnType<typeof createStore> {
     // Sync YAML config into SQLite store_collections so store.ts reads from DB.
     withConfigLocked((fresh) => syncConfigToDb(store!.db, fresh));
     setDefaultLlamaCpp(llm);
-    store.llm = llm;
+    // Only bind the local engine when no remote server LLM is active:
+    // store.llm takes priority over the remote default in getLlm(), so
+    // assigning it unconditionally would bypass QMD_SERVER/--server.
+    store.llm = getActiveRemoteLLM() ?? llm;
   }
   return store;
 }
