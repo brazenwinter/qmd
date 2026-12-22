@@ -5803,6 +5803,16 @@ function assertRemoteEmbeddingBoundary(db: Database, model: string, collectionNa
   const names = scopedCollectionNames(collectionName);
   const ids = names ? Array.from(resolveCollectionIds(db, names).values()) : undefined;
   if (ids?.length === 0) return;
+  // Fast path for a local model: a foreign vector space can only exist if some
+  // content_vectors row belongs to a remote-openai space. The probe rides the
+  // covering (model, ...) index and is ~1 ms, against ~128 ms for the full
+  // row-level check that searches all 277k vector rows. Measured 2026-12-22.
+  if (!model.startsWith("remote-openai:")) {
+    const anyRemote = db.prepare(
+      `SELECT 1 FROM content_vectors WHERE model GLOB 'remote-openai:*' LIMIT 1`
+    ).get();
+    if (!anyRemote) return;
+  }
   const eligible = filter ? metadataEligibleRowsSql(filter) : undefined;
   const conditions: string[] = [];
   const params: SQLiteValue[] = [];
@@ -7249,11 +7259,25 @@ export async function hybridQuery(
     const vecQueries: { text: string; queryType: "original" | "vec" | "hyde" }[] = [
       { text: query, queryType: "original" },
     ];
+    const vecLines: { text: string; queryType: "original" | "vec" | "hyde" }[] = [];
+    const hydeLines: { text: string; queryType: "original" | "vec" | "hyde" }[] = [];
     for (const q of expanded) {
-      if (q.type === 'vec' || q.type === 'hyde') {
-        vecQueries.push({ text: q.query, queryType: q.type });
-      }
+      if (q.type === 'vec') vecLines.push({ text: q.query, queryType: q.type });
+      else if (q.type === 'hyde') hydeLines.push({ text: q.query, queryType: q.type });
     }
+    // Each vector query is a full sqlite-vec scan (~250-300 ms measured
+    // 2026-12-22). Expansion models emit 2-5 vec lines plus a hyde line, and
+    // every extra one costs a scan without adding a new ranking signal. Cap
+    // the count — original first, then vec lines in expansion order, with a
+    // slot reserved for the hyde line (the strongest semantic variant).
+    // QMD_MAX_VEC_QUERIES raises the cap. Order stays vec-then-hyde, which
+    // callers (and the #680 routing test) expect.
+    const capRaw = Number(process.env.QMD_MAX_VEC_QUERIES ?? "");
+    const maxVecQueries = Number.isFinite(capRaw) && capRaw >= 1 ? Math.floor(capRaw) : 4;
+    const hydeSlots = hydeLines.length > 0 ? Math.min(1, Math.max(0, maxVecQueries - 1)) : 0;
+    const vecSlots = Math.max(0, maxVecQueries - 1 - hydeSlots);
+    vecQueries.push(...vecLines.slice(0, vecSlots));
+    if (hydeSlots > 0) vecQueries.push(hydeLines[0]!);
 
     // Batch embed all vector queries in a single call
     const llm = getLlm(store);
